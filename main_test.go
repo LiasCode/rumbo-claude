@@ -60,7 +60,7 @@ func TestProviderProcess(t *testing.T) {
 	frame := receive()
 	var initialized protocol.InitializeResult
 	json.Unmarshal(frame.Result, &initialized)
-	if frame.Error != nil || initialized.Name != "claude" || initialized.Protocol != 1 || len(initialized.Functions) != 4 {
+	if frame.Error != nil || initialized.Name != "claude" || initialized.Protocol != 1 || len(initialized.Functions) != 5 {
 		t.Fatalf("initialize: %+v", frame)
 	}
 	send(2, "invoke", protocol.InvokeParams{Name: "account"})

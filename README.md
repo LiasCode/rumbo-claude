@@ -54,7 +54,11 @@ In rumbo's interface:
 4. `/use claude` offers the models your account can use.
 5. `/account` says whether a sign-in is stored, with the link to your plan's
    usage.
-6. `/logout` deletes this provider's tokens on this machine. It does **not**
+6. `/providers claude usage` says how much of the subscription's limits is
+   used (the five-hour session, the week, and any per-model week), and when
+   each resets. It asks the endpoint Claude Code uses, which is not part of
+   Anthropic's public API and may change.
+7. `/logout` deletes this provider's tokens on this machine. It does **not**
    revoke them at Anthropic, or sign out other programs.
 
 It signs in with [pi](https://pi.dev)'s **copy code** flow, so the browser
@@ -172,7 +176,7 @@ The tests call no outside service: they run against local HTTP servers, and
 the real protocol in a subprocess. They cover PKCE, the OAuth state,
 cancelling, shared renewal and rotation, permissions, errors that show no
 token, streaming, tools and the images of their results, reasoning, caching,
-options, and a real JSON-RPC session.
+options, the subscription's usage, and a real JSON-RPC session.
 
 ## Provenance
 

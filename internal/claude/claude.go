@@ -104,6 +104,7 @@ var description = protocol.Description{
 			Confirm:     "This signs out this external provider locally. It does not revoke tokens at Anthropic or touch other applications.",
 		},
 		{Name: "account", Description: "Show whether this provider is signed in, without exposing tokens"},
+		{Name: "usage", Description: "Show how much of the subscription's limits is used, and when each resets"},
 	},
 }
 
@@ -123,6 +124,8 @@ func (h *Handler) InvokeDialog(ctx context.Context, name string, _ json.RawMessa
 		return h.logout(ctx)
 	case "account":
 		return h.account()
+	case "usage":
+		return h.usage(ctx)
 	}
 
 	return nil, fmt.Errorf("unknown function %q", name)
