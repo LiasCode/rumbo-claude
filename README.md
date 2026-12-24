@@ -3,9 +3,8 @@
 An **external** rumbo provider that uses a Claude Pro or Max subscription.
 It is a program of its own that speaks rumbo's Agent Provider Protocol,
 version 1, on its stdin and stdout. It does not change rumbo, is not
-registered by itself, and imports none of rumbo's `internal` packages: it
-carries a copy of rumbo's protocol code, so it builds without rumbo's
-repository.
+registered by itself, and has its own code for the protocol, so it builds
+without rumbo's repository.
 
 ## Install
 
@@ -89,12 +88,39 @@ opened for you. pi's alternative, an HTTP callback, is not implemented.
 
 ## Models and options
 
-After signing in, `rumbo provider models claude` lists the model IDs, and
-`rumbo provider set claude model=<model-id>` chooses the one new sessions
-start with.
+After signing in, `rumbo provider models claude` lists the model IDs with
+what each one takes, and `rumbo provider set claude model=<model-id>`
+chooses the one new sessions start with.
 
-`effort` takes `low`, `medium`, `high`, `xhigh`, or `max`, as the model
-allows. With rumbo 0.6.0 or later, these set it for the provider, show it,
+`rumbo provider show claude` says what every option does and its value:
+
+| Option | What it chooses |
+|---|---|
+| `effort` | How much the model thinks and how thorough it is |
+| `thinking`, `thinking_budget` | Whether it thinks before it answers, and with how many tokens on the older models |
+| `thinking_display` | Whether you see what it thinks: `summarized`, `titles`, `updates`, or `omitted` |
+| `fallback` | Who answers when the model declines for safety |
+| `task_budget` | How many tokens it plans each task for |
+| `cache_ttl` | How long a conversation stays in the cache: `5m` or `1h` |
+| `parallel_tools` | Whether it can call several tools at once |
+| `web_search`, `web_fetch` | Whether it can search the web, and read pages. Anthropic runs both |
+| `web_max_uses`, `web_fetch_tokens` | How many times it can use each in an answer, and how much of a page it reads |
+| `web_domains`, `web_blocked_domains`, `web_country` | Where it looks, and for which country |
+| `speed` | `fast`, on the models that have it. **Anthropic charges it to your usage credits, not to the subscription** |
+
+Searches and pages can take more of your limits than they seem to:
+
+- `web_fetch` reads about 25,000 tokens of a page at most. With
+  `web_fetch_tokens=0` there is no limit, and one long page can take most of
+  the context: `https://go.dev/dl/` took 700,000 tokens.
+- What a search or a page brings stays in the conversation, and each request
+  after it reads it again.
+
+An option you do not choose is not sent, except for that limit of a page and
+only with `web_fetch`. The Priority Tier and the region requests are
+processed in are of organizations with an API key, so they are not offered.
+
+With rumbo 0.6.0 or later, these set an option for the provider, show it,
 and clear it:
 
 ```sh
@@ -114,8 +140,11 @@ again.
 ## What it sends and receives
 
 It streams text, tool calls and results, signed reasoning, token usage, and
-the context's size when the API reports it. Rate limits and overload are
-marked for a retry, also when they come inside the stream after an HTTP 200.
+the context's size when the API reports it. What the model thinks, when
+`thinking_display` asks for it, and what it searches are told apart from the
+answer, which a rumbo later than 0.16.0 shows. A text that cites pages links
+to them. Rate limits and overload are marked for a retry, also when they
+come inside the stream after an HTTP 200.
 A stream without `message_stop` and a stop reason is not taken for a whole
 response, and the HTTP body is always closed. A context too large for the
 model is reported to rumbo, which compacts it.
@@ -148,20 +177,21 @@ subscription's limits. Nothing falls back to billing an API key.
 It has been used with a real subscription account: long sessions with
 `claude-opus-5-5`, with tool calls, signed reasoning, prompt caching, and
 compaction, and an image in a tool's result that the model read back
-correctly.
+correctly. The options were tried with `claude-opus-5-6`, but for `speed`,
+`thinking`, `web_domains`, and a `fallback` of your own models, which were
+only tried against a local server.
+
+The API says it refuses the thinking of a session whose tools or
+instructions changed. This provider then asks again without that thinking.
+With a subscription it was seen to leave it out by itself, with no error.
 
 ## Keeping up with rumbo
 
-`protocol/types.go` and `protocol/serve.go` are copies of rumbo's, unchanged.
-rumbo's protocol only grows. When it does, copy both files again from
-rumbo's `protocol/`, and send what is new from `internal/claude`, as was done
-for the images of a tool's result. With rumbo checked out beside this
-directory, these say whether they are still the same:
-
-```sh
-diff ../rumbo/protocol/types.go protocol/types.go
-diff ../rumbo/protocol/serve.go protocol/serve.go
-```
+`protocol/types.go` and `protocol/serve.go` began as copies of rumbo's, from
+when it was written in Go, and are now this repository's own. rumbo's
+protocol only grows, and a host ignores what it does not know. When it does
+grow, `docs/protocol.md` in rumbo's repository says how: add what is new to
+those two files, and send it from `internal/claude`.
 
 ## Tests
 
@@ -176,7 +206,8 @@ The tests call no outside service: they run against local HTTP servers, and
 the real protocol in a subprocess. They cover PKCE, the OAuth state,
 cancelling, shared renewal and rotation, permissions, errors that show no
 token, streaming, tools and the images of their results, reasoning, caching,
-options, the subscription's usage, and a real JSON-RPC session.
+options, searches and what they cite, pauses, the subscription's usage, and
+a real JSON-RPC session.
 
 ## Provenance
 

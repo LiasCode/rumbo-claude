@@ -14,13 +14,7 @@ func TestAToolResultShowsItsImagesAfterItsText(t *testing.T) {
 		Images: []protocol.Image{{MediaType: "image/png", Data: []byte("png bytes")}},
 	}}}
 
-	converted, err := blocks(message)
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sent, _ := json.Marshal(converted)
+	sent, _ := json.Marshal(blocks(message, nil, defaults, true))
 
 	var parts []struct {
 		Content []struct {
@@ -63,13 +57,8 @@ func TestAPersonsImagesComeBeforeTheirWords(t *testing.T) {
 		"":              `[{"source":{"data":"cG5nIGJ5dGVz","media_type":"image/png","type":"base64"},"type":"image"}]`,
 	} {
 		message := protocol.Message{Role: protocol.RoleUser, Content: []protocol.Block{{Type: protocol.BlockText, Text: text, Images: []protocol.Image{image}}}}
-		converted, err := blocks(message)
 
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if sent, _ := json.Marshal(converted); string(sent) != want {
+		if sent, _ := json.Marshal(blocks(message, nil, defaults, true)); string(sent) != want {
 			t.Errorf("text %q sent %s\nwant %s", text, sent, want)
 		}
 	}

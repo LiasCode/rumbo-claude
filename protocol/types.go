@@ -25,7 +25,11 @@ const (
 	MethodInvoke     = "invoke"
 	MethodCancel     = "cancel"
 	MethodDelta      = "delta"
-	MethodShutdown   = "shutdown"
+	// MethodThought tells what the model thinks, or what the service does
+	// for it, with the params of a delta. A host that does not know it
+	// ignores it.
+	MethodThought  = "thought"
+	MethodShutdown = "shutdown"
 	// MethodAsk is in both protocols: a function of the provider asks the
 	// host a question for the person, and the host asks the front end.
 	MethodAsk = "ask"
@@ -99,6 +103,10 @@ type Usage struct {
 	Output     int64 `json:"output"`
 	CacheRead  int64 `json:"cache_read,omitempty"`
 	CacheWrite int64 `json:"cache_write,omitempty"`
+	// Context is how many tokens the conversation takes with the answer,
+	// when it is not all of these: a request for which the model was asked
+	// several times costs each of them.
+	Context int64 `json:"context,omitempty"`
 }
 
 // InitializeParams opens the connection. Config is the provider's own

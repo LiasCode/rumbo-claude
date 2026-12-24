@@ -2,7 +2,6 @@
 package claude
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -29,26 +28,37 @@ import (
 // and to write whole files.
 const defaultMaxTokens = 64_000
 
-// Config contains no secrets. Tokens belong to this provider, not the host.
-type Config struct {
-	Effort string `json:"effort"`
-}
+// mostPauses is how many times an answer that is paused goes on.
+const mostPauses = 10
+
+// changed is what the API says when something came before a thinking that is
+// not what the model thought about. Nothing but its words tells this
+// failure.
+const changed = "bound to a different conversation"
+
+// identity is what the requests of a Claude Code sign-in name in the
+// anthropic-beta header, before what each one uses.
+const identity = "claude-code-20250219,oauth-2025-04-20"
 
 // Handler serves one host connection. Multiple processes share the token store.
 type Handler struct {
-	client   sdk.Client
-	config   Config
-	windows  map[string]int64
-	mu       sync.Mutex
-	keys     credentials.Store
-	http     *http.Client
-	tokenURL string
-	apiURL   string
+	client  sdk.Client
+	config  Config
+	windows map[string]int64
+	// forgetting are the models that did not take the thinking of a
+	// conversation back, which are asked to do without it from then on.
+	forgetting map[string]bool
+	mu         sync.Mutex
+	keys       credentials.Store
+	http       *http.Client
+	tokenURL   string
+	apiURL     string
 }
 
 func New() *Handler {
 	return &Handler{
-		windows: map[string]int64{}, keys: credentials.Default("claude"),
+		config:  defaults,
+		windows: map[string]int64{}, forgetting: map[string]bool{}, keys: credentials.Default("claude"),
 		http:     &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		tokenURL: "https://platform.claude.com/v1/oauth/token",
 		apiURL:   "https://api.anthropic.com",
@@ -72,7 +82,7 @@ func (h *Handler) Initialize(_ context.Context, params protocol.InitializeParams
 		option.WithAuthToken(""),
 		option.WithHeader("User-Agent", "claude-cli/2.1.322"),
 		option.WithHeader("x-app", "cli"),
-		option.WithHeader("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+		option.WithHeader("anthropic-beta", identity),
 	)
 
 	// Report the effective configuration for the host's settings view.
@@ -81,20 +91,10 @@ func (h *Handler) Initialize(_ context.Context, params protocol.InitializeParams
 	return protocol.InitializeResult{Protocol: protocol.Version, Name: "claude", Config: config, Description: description}, nil
 }
 
-// efforts are the reasoning efforts the API accepts. Which of them a model
-// takes depends on the model.
-var efforts = []string{"low", "medium", "high", "xhigh", "max"}
-
 // description is what this provider lets the user choose and ask.
 var description = protocol.Description{
-	Model: &protocol.Option{Type: protocol.OptionString, Values: "models", Description: "Claude model to use"},
-	Options: []protocol.Option{{
-		Name:        "effort",
-		Type:        protocol.OptionString,
-		Enum:        efforts,
-		Description: "How much the model thinks and how thorough it is. Empty, the model's own default applies.",
-		Default:     json.RawMessage(`""`),
-	}},
+	Model:   &protocol.Option{Type: protocol.OptionString, Values: "models", Description: "Claude model to use"},
+	Options: choices,
 	Functions: []protocol.Function{
 		{Name: "models", Description: "List the models this account can use"},
 		{Name: "login", Description: "Sign in with a Claude Pro/Max subscription (OAuth copy-code flow)"},
@@ -106,11 +106,6 @@ var description = protocol.Description{
 		{Name: "account", Description: "Show whether this provider is signed in, without exposing tokens"},
 		{Name: "usage", Description: "Show how much of the subscription's limits is used, and when each resets"},
 	},
-}
-
-// options are the values a request may carry, as described above.
-type options struct {
-	Effort string `json:"effort"`
 }
 
 // InvokeDialog implements protocol.DialogInvoker.
@@ -137,65 +132,42 @@ func (h *Handler) models(ctx context.Context) (protocol.ValuesResult, error) {
 		pages := h.client.Models.ListAutoPaging(ctx, sdk.ModelListParams{}, using...)
 		for pages.Next() {
 			model := pages.Current()
-			result.Values = append(result.Values, protocol.Value{Value: model.ID, Label: model.DisplayName})
+			result.Values = append(result.Values, protocol.Value{Value: model.ID, Label: model.DisplayName, Description: about(model)})
 		}
 		return result, pages.Err()
 	})
 }
 
 // Complete implements protocol.Handler.
-func (h *Handler) Complete(ctx context.Context, params protocol.CompleteParams, emit func(text string)) (protocol.CompleteResult, error) {
-	request, err := h.request(params)
+func (h *Handler) Complete(ctx context.Context, params protocol.CompleteParams, emit, think func(text string)) (protocol.CompleteResult, error) {
+	config, err := h.config.with(params.Options)
 
 	if err != nil {
 		return protocol.CompleteResult{}, err
 	}
 
-	stream, err := withAuth(h, ctx, func(using []option.RequestOption) (*ssestream.Stream[sdk.MessageStreamEventUnion], error) {
-		stream := h.client.Messages.NewStreaming(ctx, request, using...)
-		if err := stream.Err(); err != nil {
-			stream.Close()
-			return nil, err
-		}
-		return stream, nil
-	})
+	message, first, err := h.answer(ctx, params, config, emit, think)
+
 	if err != nil {
 		return protocol.CompleteResult{}, err
 	}
-	defer stream.Close()
-	message := sdk.Message{}
-	finished := false
 
-	for stream.Next() {
-		event := stream.Current()
-		finished = event.Type == "message_stop"
+	completed := result(message, first)
+	asked := params.Messages
 
-		if err := message.Accumulate(event); err != nil {
+	// The API rests after running many tools, and goes on when it has back
+	// what it said until then.
+	for pauses := 0; message.StopReason == sdk.StopReasonPauseTurn && pauses < mostPauses; pauses++ {
+		params.Messages = append(slices.Clip(asked), completed.Message)
+		message, first, err = h.answer(ctx, params, config, emit, think)
+
+		if err != nil {
 			return protocol.CompleteResult{}, err
 		}
 
-		if delta, ok := event.AsAny().(sdk.ContentBlockDeltaEvent); ok {
-			if text, ok := delta.Delta.AsAny().(sdk.TextDelta); ok {
-				emit(text.Text)
-			}
-		}
-		if finished {
-			break
-		}
+		completed = joined(completed, result(message, first))
 	}
 
-	if err := stream.Err(); err != nil {
-		return protocol.CompleteResult{}, classify(ctx, err)
-	}
-
-	if err := ctx.Err(); err != nil {
-		return protocol.CompleteResult{}, err
-	}
-	if !finished || message.StopReason == "" {
-		return protocol.CompleteResult{}, protocol.Transient(errors.New("Claude stream ended before message_stop or stop_reason"))
-	}
-
-	completed := result(message)
 	for i := range completed.Message.Content {
 		block := &completed.Message.Content[i]
 		if block.Type == protocol.BlockToolCall {
@@ -205,6 +177,98 @@ func (h *Handler) Complete(ctx context.Context, params protocol.CompleteParams, 
 	completed.ContextWindow = h.window(ctx, params.Model)
 
 	return completed, nil
+}
+
+// answer asks for the answer to a conversation, and tells it as it comes.
+// With it goes how many tokens the model read the first time, since it reads
+// the conversation again after each tool the API runs.
+func (h *Handler) answer(ctx context.Context, params protocol.CompleteParams, config Config, emit, think func(text string)) (sdk.Message, int64, error) {
+	stream, err := h.ask(ctx, params, config)
+
+	// The tools or the instructions are not those the model thought with, as
+	// when a session goes on with one more tool. The newest models refuse the
+	// whole request for it.
+	if err != nil && strings.Contains(err.Error(), changed) {
+		h.mu.Lock()
+		h.forgetting[params.Model] = true
+		h.mu.Unlock()
+
+		stream, err = h.ask(ctx, params, config)
+	}
+
+	if err != nil {
+		return sdk.Message{}, 0, err
+	}
+	defer stream.Close()
+	message := sdk.Message{}
+	first := int64(0)
+	finished := false
+
+	for stream.Next() {
+		event := stream.Current()
+		finished = event.Type == "message_stop"
+
+		if err := message.Accumulate(event); err != nil {
+			return sdk.Message{}, 0, err
+		}
+
+		switch event := event.AsAny().(type) {
+		case sdk.MessageStartEvent:
+			first = read(message.Usage)
+
+		case sdk.ContentBlockDeltaEvent:
+			switch delta := event.Delta.AsAny().(type) {
+			case sdk.TextDelta:
+				emit(delta.Text)
+			case sdk.ThinkingDelta:
+				if delta.Thinking != "" {
+					think(delta.Thinking)
+				}
+			}
+
+		case sdk.ContentBlockStopEvent:
+			say(message.Content[event.Index], emit, think)
+		}
+		if finished {
+			break
+		}
+	}
+
+	if err := stream.Err(); err != nil {
+		return sdk.Message{}, 0, classify(ctx, err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return sdk.Message{}, 0, err
+	}
+	if !finished || message.StopReason == "" {
+		return sdk.Message{}, 0, protocol.Transient(errors.New("Claude stream ended before message_stop or stop_reason"))
+	}
+
+	return message, first, nil
+}
+
+func (h *Handler) ask(ctx context.Context, params protocol.CompleteParams, config Config) (*ssestream.Stream[sdk.MessageStreamEventUnion], error) {
+	h.mu.Lock()
+	forgets := h.forgetting[params.Model]
+	h.mu.Unlock()
+
+	request, err := h.request(params, config, forgets)
+
+	if err != nil {
+		return nil, err
+	}
+
+	names := strings.Join(append([]string{identity}, betas(request, config, params.Messages)...), ",")
+
+	return withAuth(h, ctx, func(using []option.RequestOption) (*ssestream.Stream[sdk.MessageStreamEventUnion], error) {
+		stream := h.client.Messages.NewStreaming(ctx, request, append(using, option.WithHeader("anthropic-beta", names))...)
+		if err := stream.Err(); err != nil {
+			stream.Close()
+			return nil, err
+		}
+		return stream, nil
+	})
 }
 
 // window returns the context size reported by the API. Successful sizes are
@@ -272,7 +336,9 @@ func classify(ctx context.Context, err error) error {
 	return err
 }
 
-func (h *Handler) request(params protocol.CompleteParams) (sdk.MessageNewParams, error) {
+// request is what asks for the answer to a conversation. When it forgets,
+// the thinking of before that the API does not take any more is left out.
+func (h *Handler) request(params protocol.CompleteParams, config Config, forgets bool) (sdk.MessageNewParams, error) {
 	request := sdk.MessageNewParams{
 		Model:     params.Model,
 		MaxTokens: int64(params.MaxTokens),
@@ -280,7 +346,11 @@ func (h *Handler) request(params protocol.CompleteParams) (sdk.MessageNewParams,
 		// The host only ever appends to the history, so caching up to the last
 		// block makes every request reuse the previous one.
 		CacheControl: sdk.NewCacheControlEphemeralParam(),
+		OutputConfig: sdk.OutputConfigParam{Effort: sdk.OutputConfigEffort(config.Effort)},
+		Speed:        sdk.MessageNewParamsSpeed(config.Speed),
 	}
+
+	request.CacheControl.TTL = sdk.CacheControlEphemeralTTL(config.CacheTTL)
 
 	if params.MaxTokens == 0 {
 		request.MaxTokens = defaultMaxTokens
@@ -290,27 +360,20 @@ func (h *Handler) request(params protocol.CompleteParams) (sdk.MessageNewParams,
 		request.System = append(request.System, sdk.TextBlockParam{Text: params.System})
 	}
 
-	// Older hosts can send an explicit empty default. It inherits the
-	// configured effort just like an omitted option.
-	var chosen options
+	thinking, err := config.thinking(forgets)
 
-	if len(params.Options) > 0 {
-		decoder := json.NewDecoder(bytes.NewReader(params.Options))
-		decoder.DisallowUnknownFields()
-
-		if err := decoder.Decode(&chosen); err != nil {
-			return request, fmt.Errorf("invalid options: %w", err)
-		}
+	if err != nil {
+		return request, err
 	}
 
-	effort := chosen.Effort
+	request.Thinking = thinking
 
-	if effort == "" {
-		effort = h.config.Effort
+	if config.TaskBudget > 0 {
+		request.OutputConfig.SetExtraFields(map[string]any{"task_budget": map[string]any{"type": "tokens", "total": config.TaskBudget}})
 	}
 
-	if effort != "" {
-		request.OutputConfig = sdk.OutputConfigParam{Effort: sdk.OutputConfigEffort(effort)}
+	if config.Fallback != "" {
+		request.SetExtraFields(map[string]any{"fallbacks": config.fallbacks()})
 	}
 
 	for _, def := range params.Tools {
@@ -337,11 +400,21 @@ func (h *Handler) request(params protocol.CompleteParams) (sdk.MessageNewParams,
 		}})
 	}
 
-	for _, message := range params.Messages {
-		blocks, err := blocks(message)
+	request.Tools = append(request.Tools, config.webTools()...)
 
-		if err != nil {
-			return request, err
+	if !config.ParallelTools && len(request.Tools) > 0 {
+		request.ToolChoice = sdk.ToolChoiceUnionParam{OfAuto: &sdk.ToolChoiceAutoParam{DisableParallelToolUse: sdk.Bool(true)}}
+	}
+
+	// The API leaves out the thinking it does not take, but only when the
+	// thinking is adaptive. Otherwise all of it is left out here.
+	thinks := !forgets || thinking.OfAdaptive != nil
+
+	for index, message := range params.Messages {
+		blocks := blocks(message, params.Messages[index+1:], config, thinks)
+
+		if len(blocks) == 0 {
+			continue
 		}
 
 		if message.Role == protocol.RoleAssistant {
@@ -363,12 +436,19 @@ type reasoning struct {
 	Data      string `json:"data,omitempty"`
 }
 
-func blocks(message protocol.Message) ([]sdk.ContentBlockParamUnion, error) {
+// blocks converts a message, given those later than it, with its thinking
+// when the request thinks.
+func blocks(message protocol.Message, later []protocol.Message, config Config, thinks bool) []sdk.ContentBlockParamUnion {
 	var out []sdk.ContentBlockParamUnion
 
-	for _, block := range message.Content {
+	for index, block := range message.Content {
 		switch block.Type {
 		case protocol.BlockText:
+			// The one that cites its sources went before, as the API gave it.
+			if index > 0 && opaqueType(message.Content[index-1]) == citedData {
+				continue
+			}
+
 			// The images a person gave come before their words, as the API
 			// advises; an empty text, with images alone, is not sent.
 			for _, image := range block.Images {
@@ -397,14 +477,40 @@ func blocks(message protocol.Message) ([]sdk.ContentBlockParamUnion, error) {
 
 			switch kept.Type {
 			case "thinking":
-				out = append(out, sdk.NewThinkingBlock(kept.Signature, kept.Thinking))
+				if thinks {
+					out = append(out, sdk.NewThinkingBlock(kept.Signature, kept.Thinking))
+				}
+
 			case "redacted_thinking":
-				out = append(out, sdk.NewRedactedThinkingBlock(kept.Data))
+				if thinks {
+					out = append(out, sdk.NewRedactedThinkingBlock(kept.Data))
+				}
+
+			case servedBlock:
+				if config.goesBack(block.Data, message, later) {
+					out = append(out, given(block.Data))
+				}
+
+			case searchedBlock, fetchedBlock, fallbackBlock:
+				out = append(out, given(block.Data))
+
+			case citedData:
+				var text cited
+				_ = json.Unmarshal(block.Data, &text)
+
+				for _, piece := range text.Blocks {
+					out = append(out, given(piece))
+				}
 			}
 		}
 	}
 
-	return out, nil
+	return out
+}
+
+// given is a block that goes back to the API as it gave it.
+func given(raw json.RawMessage) sdk.ContentBlockParamUnion {
+	return param.Override[sdk.ContentBlockParamUnion](raw)
 }
 
 // toolResult converts a tool's result: its text, then the images it shows.
@@ -427,68 +533,4 @@ func imageParam(image protocol.Image) *sdk.ImageBlockParam {
 	}
 
 	return &sdk.ImageBlockParam{Source: sdk.ImageBlockParamSourceUnion{OfBase64: &source}}
-}
-
-func result(message sdk.Message) protocol.CompleteResult {
-	out := protocol.CompleteResult{
-		Message: protocol.Message{Role: protocol.RoleAssistant},
-		Stop:    stop(message.StopReason),
-		Usage: protocol.Usage{
-			Input:      message.Usage.InputTokens,
-			Output:     message.Usage.OutputTokens,
-			CacheRead:  message.Usage.CacheReadInputTokens,
-			CacheWrite: message.Usage.CacheCreationInputTokens,
-		},
-	}
-
-	for _, block := range message.Content {
-		switch variant := block.AsAny().(type) {
-		case sdk.TextBlock:
-			out.Message.Content = append(out.Message.Content, protocol.Block{Type: protocol.BlockText, Text: variant.Text})
-
-		case sdk.ToolUseBlock:
-			args := variant.Input
-
-			// Eagerly streamed arguments are not validated by the API. Invalid
-			// ones travel as a JSON string, so the host can reject them.
-			if !json.Valid(args) {
-				args, _ = json.Marshal(string(args))
-			}
-
-			out.Message.Content = append(out.Message.Content, protocol.Block{
-				Type: protocol.BlockToolCall, ID: variant.ID, Name: variant.Name, Args: args,
-			})
-
-		case sdk.ThinkingBlock:
-			out.Message.Content = append(out.Message.Content, opaque(reasoning{
-				Type: "thinking", Thinking: variant.Thinking, Signature: variant.Signature,
-			}))
-
-		case sdk.RedactedThinkingBlock:
-			out.Message.Content = append(out.Message.Content, opaque(reasoning{Type: "redacted_thinking", Data: variant.Data}))
-		}
-	}
-
-	return out
-}
-
-func opaque(kept reasoning) protocol.Block {
-	raw, _ := json.Marshal(kept)
-
-	return protocol.Block{Type: protocol.BlockOpaque, Data: raw}
-}
-
-func stop(reason sdk.StopReason) string {
-	switch reason {
-	case sdk.StopReasonEndTurn, sdk.StopReasonStopSequence:
-		return protocol.StopEnd
-	case sdk.StopReasonToolUse:
-		return protocol.StopToolCalls
-	case sdk.StopReasonMaxTokens:
-		return protocol.StopMaxTokens
-	case sdk.StopReasonRefusal:
-		return protocol.StopRefusal
-	}
-
-	return string(reason)
 }

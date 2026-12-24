@@ -78,7 +78,7 @@ func TestUnauthorizedRenewsAndRetriesOnce(t *testing.T) {
 			if operation == "models" {
 				_, err = h.models(context.Background())
 			} else {
-				_, err = h.Complete(context.Background(), protocol.CompleteParams{Model: "model", System: "stable", Messages: []protocol.Message{{Role: protocol.RoleUser, Content: []protocol.Block{{Type: protocol.BlockText, Text: "hi"}}}}}, func(string) {})
+				_, err = h.Complete(context.Background(), protocol.CompleteParams{Model: "model", System: "stable", Messages: []protocol.Message{{Role: protocol.RoleUser, Content: []protocol.Block{{Type: protocol.BlockText, Text: "hi"}}}}}, func(string) {}, func(string) {})
 			}
 			if operation == "still-unauthorized" {
 				if err == nil || protocol.IsTransient(err) || !strings.Contains(err.Error(), "/login") {
@@ -182,7 +182,7 @@ func TestIncompleteStreamsAreNotSuccessfulAnswers(t *testing.T) {
 			h := testHandler(t)
 			h.apiURL = server.URL
 			h.Initialize(context.Background(), protocol.InitializeParams{})
-			result, err := h.Complete(context.Background(), protocol.CompleteParams{Model: "model"}, func(string) {})
+			result, err := h.Complete(context.Background(), protocol.CompleteParams{Model: "model"}, func(string) {}, func(string) {})
 			if err == nil || protocol.IsTransient(err) != tc.transient || len(result.Message.Content) != 0 {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
@@ -217,7 +217,7 @@ func TestStreamBodyClosedOnEveryExit(t *testing.T) {
 			})
 			h.Initialize(context.Background(), protocol.InitializeParams{})
 			h.windows["model"] = 200000 // No unrelated metadata call in this test.
-			_, err := h.Complete(context.Background(), protocol.CompleteParams{Model: "model"}, func(string) {})
+			_, err := h.Complete(context.Background(), protocol.CompleteParams{Model: "model"}, func(string) {}, func(string) {})
 			if (err != nil) != broken {
 				t.Fatalf("broken=%v err=%v", broken, err)
 			}
@@ -266,7 +266,7 @@ func TestMetadataFailureDoesNotPoisonCache(t *testing.T) {
 func TestFullToolSchemaPreserved(t *testing.T) {
 	h := testHandler(t)
 	schema := json.RawMessage(`{"type":"object","properties":{"value":{"$ref":"#/$defs/value"}},"required":["value"],"additionalProperties":false,"$defs":{"value":{"oneOf":[{"type":"integer","minimum":9007199254740993},{"type":"string"}]}}}`)
-	request, err := h.request(protocol.CompleteParams{Tools: []protocol.ToolDef{{Name: "custom", Schema: schema}}})
+	request, err := h.request(protocol.CompleteParams{Tools: []protocol.ToolDef{{Name: "custom", Schema: schema}}}, defaults, false)
 	if err != nil {
 		t.Fatal(err)
 	}

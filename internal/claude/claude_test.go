@@ -65,7 +65,7 @@ func TestCompleteRoundTripsThinkingAndToolCalls(t *testing.T) {
 
 	handler := testHandler(t)
 	handler.apiURL = server.URL
-	config, _ := json.Marshal(Config{Effort: "high"})
+	config := json.RawMessage(`{"effort":"high"}`)
 
 	if _, err := handler.Initialize(context.Background(), protocol.InitializeParams{Config: config}); err != nil {
 		t.Fatal(err)
@@ -91,7 +91,7 @@ func TestCompleteRoundTripsThinkingAndToolCalls(t *testing.T) {
 	}
 
 	var streamed strings.Builder
-	result, err := handler.Complete(context.Background(), params, func(text string) { streamed.WriteString(text) })
+	result, err := handler.Complete(context.Background(), params, func(text string) { streamed.WriteString(text) }, func(string) {})
 
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func TestTemporaryFailuresAreMarkedTransient(t *testing.T) {
 
 	handler := testHandler(t)
 	handler.apiURL = server.URL
-	config, _ := json.Marshal(Config{})
+	config := json.RawMessage(`{}`)
 	handler.Initialize(context.Background(), protocol.InitializeParams{Config: config})
 
 	params := protocol.CompleteParams{
@@ -160,14 +160,14 @@ func TestTemporaryFailuresAreMarkedTransient(t *testing.T) {
 		Messages: []protocol.Message{{Role: protocol.RoleUser, Content: []protocol.Block{{Type: protocol.BlockText, Text: "hi"}}}},
 	}
 
-	if _, err := handler.Complete(context.Background(), params, func(string) {}); !protocol.IsTransient(err) {
+	if _, err := handler.Complete(context.Background(), params, func(string) {}, func(string) {}); !protocol.IsTransient(err) {
 		t.Fatalf("529: err = %v, want transient", err)
 	}
 
 	status = 401
 	handler.tokenURL = server.URL // Both the API and the renewal reject this sign-in.
 
-	if _, err := handler.Complete(context.Background(), params, func(string) {}); err == nil || protocol.IsTransient(err) {
+	if _, err := handler.Complete(context.Background(), params, func(string) {}, func(string) {}); err == nil || protocol.IsTransient(err) {
 		t.Fatalf("401: err = %v, want a permanent failure", err)
 	}
 }
@@ -203,7 +203,7 @@ func TestDescriptionFunctionsAndOptions(t *testing.T) {
 
 	handler := testHandler(t)
 	handler.apiURL = server.URL
-	config, _ := json.Marshal(Config{Effort: "low"})
+	config := json.RawMessage(`{"effort":"low"}`)
 	described, err := handler.Initialize(context.Background(), protocol.InitializeParams{Config: config})
 
 	if err != nil || described.Model == nil || described.Model.Values != "models" || described.Options[0].Name != "effort" || described.Functions[0].Name != "models" {
@@ -226,7 +226,7 @@ func TestDescriptionFunctionsAndOptions(t *testing.T) {
 		Options:  json.RawMessage(`{"effort":"high"}`),
 	}
 
-	handler.Complete(context.Background(), params, func(string) {})
+	handler.Complete(context.Background(), params, func(string) {}, func(string) {})
 
 	// The option sent with the request wins over the configured one.
 	if sent, _ := json.Marshal(completion["output_config"]); string(sent) != `{"effort":"high"}` {
@@ -237,7 +237,7 @@ func TestDescriptionFunctionsAndOptions(t *testing.T) {
 	// hosts inherit the configured effort.
 	for _, options := range []string{`{"effort":""}`, `{}`, ``} {
 		params.Options = json.RawMessage(options)
-		handler.Complete(context.Background(), params, func(string) {})
+		handler.Complete(context.Background(), params, func(string) {}, func(string) {})
 
 		if sent, _ := json.Marshal(completion["output_config"]); string(sent) != `{"effort":"low"}` {
 			t.Fatalf("options %s: output_config = %s", options, sent)
@@ -246,7 +246,7 @@ func TestDescriptionFunctionsAndOptions(t *testing.T) {
 
 	params.Options = json.RawMessage(`{"temperature":2}`)
 
-	if _, err := handler.Complete(context.Background(), params, func(string) {}); err == nil || !strings.Contains(err.Error(), "invalid options") {
+	if _, err := handler.Complete(context.Background(), params, func(string) {}, func(string) {}); err == nil || !strings.Contains(err.Error(), "invalid options") {
 		t.Fatalf("an option the provider did not describe: err = %v", err)
 	}
 }
@@ -301,7 +301,7 @@ func TestContextWindowAndOverflow(t *testing.T) {
 
 	handler := testHandler(t)
 	handler.apiURL = server.URL
-	config, _ := json.Marshal(Config{})
+	config := json.RawMessage(`{}`)
 	handler.Initialize(context.Background(), protocol.InitializeParams{Config: config})
 
 	params := protocol.CompleteParams{
@@ -310,7 +310,7 @@ func TestContextWindowAndOverflow(t *testing.T) {
 	}
 
 	for range 2 {
-		result, err := handler.Complete(context.Background(), params, func(string) {})
+		result, err := handler.Complete(context.Background(), params, func(string) {}, func(string) {})
 
 		if err != nil || result.ContextWindow != 1_000_000 {
 			t.Fatalf("window = %d, err = %v", result.ContextWindow, err)
@@ -323,7 +323,7 @@ func TestContextWindowAndOverflow(t *testing.T) {
 
 	tooLong = true
 
-	if _, err := handler.Complete(context.Background(), params, func(string) {}); !protocol.IsOverflow(err) {
+	if _, err := handler.Complete(context.Background(), params, func(string) {}, func(string) {}); !protocol.IsOverflow(err) {
 		t.Fatalf("a prompt that does not fit: err = %v, want an overflow", err)
 	}
 }
@@ -336,13 +336,25 @@ func TestInitializeSaysEveryDefault(t *testing.T) {
 
 	said, err := testHandler(t).Initialize(context.Background(), protocol.InitializeParams{Config: json.RawMessage(`{"effort":"high"}`)})
 
-	if err != nil || string(said.Config) != `{"effort":"high"}` {
-		t.Fatalf("config = %s, err = %v", said.Config, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var config map[string]json.RawMessage
+	json.Unmarshal(said.Config, &config)
+
+	if string(config["effort"]) != `"high"` || len(config) != len(said.Options) {
+		t.Fatalf("config = %s", said.Config)
 	}
 
 	for _, option := range said.Options {
 		if len(option.Default) == 0 {
 			t.Errorf("option %s has no default", option.Name)
+		}
+
+		// What nobody chose is said as the default of the option.
+		if option.Name != "effort" && string(config[option.Name]) != string(option.Default) {
+			t.Errorf("option %s: config says %s, and its default is %s", option.Name, config[option.Name], option.Default)
 		}
 	}
 }

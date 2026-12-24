@@ -23,10 +23,13 @@ type DialogInvoker interface {
 }
 
 // Handler is what a provider implements. Serve turns it into a protocol
-// server, so a provider written in Go needs nothing else.
+// server, so a provider written in Go needs nothing else. While it answers,
+// Complete tells the text of the answer with emit, and with think what the
+// model thinks on the way to it, or what the service does for it meanwhile.
+// It ends each thought with the end of a line.
 type Handler interface {
 	Initialize(ctx context.Context, params InitializeParams) (InitializeResult, error)
-	Complete(ctx context.Context, params CompleteParams, emit func(text string)) (CompleteResult, error)
+	Complete(ctx context.Context, params CompleteParams, emit, think func(text string)) (CompleteResult, error)
 }
 
 // Serve speaks the protocol on r and w until the host sends shutdown or
@@ -120,12 +123,14 @@ func (s *server) dispatch(ctx context.Context, frame Frame) bool {
 		id := *frame.ID
 
 		s.background(ctx, id, func(ctx context.Context) (any, error) {
-			emit := func(text string) {
-				raw, _ := json.Marshal(DeltaParams{ID: id, Text: text})
-				s.send(Frame{Method: MethodDelta, Params: raw})
+			tell := func(method string) func(text string) {
+				return func(text string) {
+					raw, _ := json.Marshal(DeltaParams{ID: id, Text: text})
+					s.send(Frame{Method: method, Params: raw})
+				}
 			}
 
-			return s.handler.Complete(ctx, params, emit)
+			return s.handler.Complete(ctx, params, tell(MethodDelta), tell(MethodThought))
 		})
 
 	case MethodCancel:
